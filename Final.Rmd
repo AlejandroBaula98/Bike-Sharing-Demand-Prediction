@@ -1,0 +1,697 @@
+---
+title: "Proyecto CD-501 | Avance 2 | Grupo 1"
+subtitle: "Predicción de la demanda diaria de alquiler de bicicletas"
+author: "Integrantes: Oscar Castrillo Obregon, Alejandro Serrano Rodríguez, Vanessa Ulloa Martínez"
+date: "Diciembre 2026"
+output:
+  html_document:
+    df_print: kable
+---
+
+# Descripción del problema
+
+La demanda de bicicletas compartidas cambia según el clima y el momento del año. Predecir la cantidad de alquileres diarios ayuda a distribuir mejor las bicicletas, anticipar necesidades operativas y reducir situaciones de escasez o exceso de unidades. En este segundo avance se desarrollan y evalúan tres modelos de regresión para comparar su desempeño e identificar las variables que presentan mayor relevancia en la estimación de la demanda diaria.
+
+# Presentación del dataset
+
+Se usa el archivo `Bike Sharing Demand.csv`, que contiene observaciones diarias de 2011 y 2012. La variable objetivo es **`cnt`**, el total de bicicletas alquiladas en cada día. Entre las variables explicativas están el mes, la estación, el día de semana, los feriados, la temperatura, la humedad, el viento y el estado del tiempo.
+
+`casual` y `registered` son partes del total `cnt`, por lo cual **no serán incluidos como predictores**, ya que es información que no se conocería antes de observar el total diario.
+
+```{r}
+# Importar librerías
+library(tidyverse)
+library(caret)
+library(randomForest)
+library(rpart)
+library(lubridate)
+library(knitr)
+
+# Cargar el dataset
+# Aceptar el nombre original o day.csv del dataset oficial de UCI.
+archivo_datos <- if (file.exists("Bike Sharing Demand.csv")) {
+  "Bike Sharing Demand.csv"
+} else if (file.exists("day.csv")) {
+  "day.csv"
+} else {
+  stop("No se encontro Bike Sharing Demand.csv ni day.csv en el directorio de trabajo.")
+}
+datos <- read_csv(archivo_datos, show_col_types = FALSE)
+datos$dteday <- as.Date(datos$dteday)
+datos$mes <- as.integer(format(datos$dteday, "%m"))
+datos$fin_semana <- ifelse(datos$weekday %in% c(0, 6),
+                          "Fin de semana", "Lunes a viernes")
+```
+
+## Estructura del archivo
+
+```{r}
+dim(datos)
+```
+
+```{r}
+str(datos)
+```
+
+```{r}
+head(datos)
+```
+
+Las principales variables originales son: `instant` (identificador), `dteday` (fecha), `season` (estación), `yr` (año), `mnth` (mes), `holiday` (feriado), `weekday` (día de semana), `workingday` (día laborable sin feriado), `weathersit` (condición meteorológica), `temp` (temperatura normalizada), `atemp` (sensación térmica normalizada), `hum` (humedad normalizada), `windspeed` (viento normalizado), `casual`, `registered` y `cnt` (demanda total).
+
+# Calidad de datos
+
+```{r}
+cat("Filas:", nrow(datos), "\n")
+```
+
+```{r}
+cat("Columnas originales:", ncol(datos) - 2, "\n")
+```
+
+```{r}
+cat("Valores faltantes:", sum(is.na(datos)), "\n")
+```
+
+```{r}
+cat("Filas duplicadas:", sum(duplicated(datos)), "\n")
+```
+
+```{r}
+cat("Fechas repetidas:", sum(duplicated(datos$dteday)), "\n")
+```
+
+```{r}
+cat("Coincidencia cnt = casual + registered:",
+    all(datos$cnt == datos$casual + datos$registered), "\n")
+```
+
+En el Avance 1 no se observaron valores ausentes ni filas duplicadas. Las 731 fechas fueron únicas. Se conservaron todos los registros para el EDA.
+
+# Estadística descriptiva y valores atípicos
+
+```{r}
+datos %>% summarise(
+  media = mean(cnt), mediana = median(cnt),
+  desviacion = sd(cnt), minimo = min(cnt), maximo = max(cnt),
+  q1 = quantile(cnt, 0.25), q3 = quantile(cnt, 0.75)
+) %>% kable(digits = 2)
+```
+
+```{r}
+q1 <- quantile(datos$cnt, 0.25)
+q3 <- quantile(datos$cnt, 0.75)
+lim_inf <- q1 - 1.5 * (q3 - q1)
+lim_sup <- q3 + 1.5 * (q3 - q1)
+sum(datos$cnt < lim_inf | datos$cnt > lim_sup)
+```
+
+En el Avance 1, la regla de 1,5 veces el rango intercuartílico no identificó valores atípicos en `cnt`. Esto no descarta variaciones relevantes por estacionalidad o clima.
+
+```{r}
+ggplot(datos, aes(x = cnt)) +
+  geom_histogram(bins = 25, fill = "steelblue", color = "white") +
+  labs(title = "Distribución de la demanda diaria", x = "Alquileres por día", y = "Frecuencia") +
+  theme_minimal()
+```
+
+```{r}
+ggplot(datos, aes(x = cnt)) +
+  geom_boxplot(fill = "skyblue") +
+  labs(title = "Boxplot de demanda diaria", x = "Alquileres por día") +
+  theme_minimal()
+```
+
+# Visualizaciones obligatorias
+
+## Demanda por mes
+
+```{r}
+datos %>% group_by(mes) %>% summarise(demanda_media = mean(cnt), .groups = "drop") %>%
+  ggplot(aes(x = mes, y = demanda_media)) +
+  geom_col(fill = "steelblue") +
+  scale_x_continuous(breaks = 1:12) +
+  labs(title = "Demanda diaria promedio por mes", x = "Mes", y = "Bicicletas por día (promedio)") +
+  theme_minimal()
+```
+
+La demanda suele ser menor al inicio del año y mayor entre finales de primavera y principios de otoño. Comparar **promedios diarios**, y no totales por mes, evita que los meses más largos parezcan tener mayor demanda solo por su duración.
+
+## Días de semana frente a fin de semana
+
+```{r}
+datos %>% group_by(fin_semana) %>%
+  summarise(demanda_media = mean(cnt), dias = n(), .groups = "drop") %>% kable(digits = 1)
+```
+
+```{r}
+datos %>% group_by(fin_semana) %>% summarise(demanda_media = mean(cnt), .groups = "drop") %>%
+  ggplot(aes(x = fin_semana, y = demanda_media)) +
+  geom_col(fill = "steelblue") +
+  labs(title = "Demanda diaria promedio: semana vs. fin de semana",
+       x = "Tipo de día", y = "Bicicletas por día (promedio)") +
+  theme_minimal()
+```
+
+Se utiliza `weekday` (0 = domingo, 6 = sábado) para identificar el fin de semana. `workingday` **no equivale exactamente** a lunes-viernes porque también excluye feriados.
+
+## Demanda y temperatura
+
+```{r}
+datos %>% ggplot(aes(x = temp * 41, y = cnt)) +
+  geom_point(alpha = 0.35, color = "steelblue") +
+  geom_smooth(method = "lm", se = FALSE, color = "firebrick") +
+  labs(title = "Demanda diaria y temperatura", x = "Temperatura aproximada (°C)", y = "Bicicletas por día") +
+  theme_minimal()
+```
+
+```{r}
+cor(datos$temp, datos$cnt)
+```
+
+La correlación de Pearson es positiva (aproximadamente 0,627). La temperatura se expresa de forma aproximada en °C al multiplicar `temp`, originalmente normalizada, por 41. La asociación no prueba causalidad y puede coexistir con efectos de mes y estación. \# Análisis temporal y otras condiciones
+
+```{r}
+datos %>% group_by(yr) %>% summarise(demanda_media = mean(cnt), .groups = "drop") %>% kable(digits = 1)
+```
+
+```{r}
+datos %>% group_by(season) %>% summarise(demanda_media = mean(cnt), .groups = "drop") %>% kable(digits = 1)
+```
+
+```{r}
+datos %>% group_by(weathersit) %>% summarise(demanda_media = mean(cnt), .groups = "drop") %>% kable(digits = 1)
+```
+
+```{r}
+datos %>% summarise(
+  cor_temp = cor(cnt, temp),
+  cor_atemp = cor(cnt, atemp),
+  cor_hum = cor(cnt, hum),
+  cor_viento = cor(cnt, windspeed)
+) %>% kable(digits = 3)
+```
+
+Entre 2011 y 2012 hay una diferencia importante de demanda promedio. También se aprecia menor demanda en condiciones meteorológicas desfavorables. Estas relaciones se evalúan en conjunto mediante los modelos.
+
+# Primera hipótesis predictiva
+
+**Hipótesis inicial:** la temperatura y la sensación térmica, el mes o estación, el año y las condiciones meteorológicas se asocian con la demanda diaria de bicicletas. Se espera una mayor demanda con temperaturas moderadas o cálidas y buen tiempo, y una menor demanda en condiciones desfavorables.
+
+Como `temp` y `atemp` pueden aportar información similar, se revisa su relación en los datos de entrenamiento. Las observaciones son temporales, por lo cual se realiza una división cronológica.
+
+------------------------------------------------------------------------
+
+# Preparación del dataset
+
+## Limpieza final del dataset
+
+Antes de entrenar los modelos se verifica nuevamente la calidad de los datos. Se conservan los registros completos y únicos, según las verificaciones del Avance 1.
+
+```{r}
+# Revisar estructura del dataset
+str(datos)
+```
+
+```{r}
+# Revisar valores faltantes
+sum(is.na(datos))
+```
+
+```{r}
+# Revisar registros duplicados
+sum(duplicated(datos))
+```
+
+```{r}
+# Revisar fechas duplicadas
+sum(duplicated(datos$dteday))
+```
+
+```{r}
+# Resumen estadístico
+summary(datos)
+```
+
+## Ingeniería de características (Feature Engineering)
+
+Se utiliza la librería `lubridate` para extraer el año, el mes y el día de la semana a partir de la fecha de cada observación.
+
+```{r}
+# Transformar la variable fecha
+datos$dteday <- ymd(datos$dteday)
+
+# Extraer características de la fecha
+datos$anio <- year(datos$dteday)
+datos$mes <- month(datos$dteday)
+datos$dia_semana <- wday(datos$dteday)
+
+# Revisar las nuevas variables
+head(datos)
+```
+
+Con `wday()`, el domingo corresponde a 1 y el sábado a 7. Se utiliza esta nueva codificación en lugar de la variable original `weekday`.
+
+## Codificación de variables categóricas
+
+Las variables categóricas se convierten a factores para que sus códigos no se interpreten como cantidades continuas. La variable objetivo `cnt` permanece numérica.
+
+```{r}
+# Convertir variables categóricas
+datos$mes <- factor(datos$mes)
+datos$dia_semana <- factor(datos$dia_semana)
+datos$holiday <- factor(datos$holiday)
+datos$weathersit <- factor(datos$weathersit)
+datos$season <- factor(datos$season)
+datos$workingday <- factor(datos$workingday)
+datos$fin_semana <- factor(datos$fin_semana)
+
+# Verificar las transformaciones
+str(datos)
+```
+
+## Selección de variables predictoras
+
+Se seleccionan las variables climáticas y temporales que se utilizarán en los tres modelos. Se excluye `instant` por ser un identificador, y `casual` y `registered` para evitar la fuga de información. Se priorizan el mes y el día de la semana derivados de la fecha, evitando incluir simultáneamente sus equivalentes originales, la estación, el indicador de fin de semana y el día laborable. Se conserva `temp` en lugar de `atemp` como decisión preliminar para reducir redundancia. La fecha original se conserva únicamente para ordenar y dividir los registros.
+
+```{r}
+# Seleccionar variables para el modelo
+datos_modelo <- datos %>%
+  select(dteday,
+         anio,
+         mes,
+         dia_semana,
+         holiday,
+         weathersit,
+         temp,
+         hum,
+         windspeed,
+         cnt)
+
+# Revisar el dataset final
+str(datos_modelo)
+```
+
+```{r}
+head(datos_modelo)
+```
+
+```{r}
+dim(datos_modelo)
+```
+
+# División Train/Test
+
+El conjunto de datos se divide en un 80 % para entrenamiento y un 20 % para prueba, respetando el orden cronológico. Los registros más antiguos se utilizan para entrenar y los más recientes para evaluar los modelos.
+
+```{r}
+# Ordenar los datos por fecha
+datos_modelo <- datos_modelo %>%
+  arrange(dteday)
+
+# Definir cantidad de registros para entrenamiento
+trainIndex <- floor(0.80 * nrow(datos_modelo))
+
+# Dividir entrenamiento y prueba
+train_data <- datos_modelo[1:trainIndex, ]
+test_data <- datos_modelo[-(1:trainIndex), ]
+
+# Mostrar cantidad de registros
+nrow(train_data)
+```
+
+```{r}
+nrow(test_data)
+```
+
+```{r}
+# Revisar periodos de entrenamiento y prueba
+range(train_data$dteday)
+```
+
+```{r}
+range(test_data$dteday)
+```
+
+```{r}
+# Eliminar fecha original antes del entrenamiento
+train_data <- train_data %>% select(-dteday)
+test_data <- test_data %>% select(-dteday)
+```
+
+## Correlación entre temperatura y sensación térmica
+
+Se revisa la correlación entre las dos variables en el periodo de entrenamiento para valorar la decisión de conservar únicamente `temp`.
+
+```{r}
+# Ordenar los datos originales por fecha
+datos_ordenados <- datos %>% arrange(dteday)
+
+# Calcular correlación en el conjunto de entrenamiento
+cor(datos_ordenados$temp[1:trainIndex],
+    datos_ordenados$atemp[1:trainIndex])
+```
+
+# Entrenamiento de modelos predictivos
+
+Se desarrollan tres modelos supervisados de regresión utilizando las mismas variables predictoras y el mismo conjunto de entrenamiento. No se aplica validación cruzada adicional, ya que se utiliza una división Train/Test cronológica. Las configuraciones de los modelos se establecen antes de evaluar el conjunto de prueba.
+
+```{r}
+# Definir control de entrenamiento
+control <- trainControl(method = "none")
+
+# Fórmula general
+fml <- cnt ~ .
+
+# Establecer semilla
+set.seed(123)
+```
+
+## Modelo de regresión lineal múltiple
+
+La regresión lineal múltiple permite estimar la demanda diaria a partir de la relación lineal con diferentes variables explicativas.
+
+```{r}
+# Entrenar modelo de regresión lineal múltiple
+model_linear <- lm(cnt ~ anio +
+                     mes +
+                     dia_semana +
+                     holiday +
+                     weathersit +
+                     temp +
+                     hum +
+                     windspeed,
+                   data = train_data)
+
+# Mostrar resultados del modelo
+summary(model_linear)
+```
+
+## Modelo de árbol de regresión
+
+El árbol de regresión divide los datos en grupos según las características de los predictores. Se utiliza una configuración fija con parámetro de complejidad `cp = 0.01`.
+
+```{r}
+# Entrenar modelo de árbol de regresión
+model_tree <- train(fml,
+                    data = train_data,
+                    method = "rpart",
+                    trControl = control,
+                    tuneGrid = data.frame(cp = 0.01),
+                    metric = "RMSE")
+
+# Mostrar resultados del modelo
+print(model_tree)
+```
+
+## Modelo Random Forest
+
+Random Forest combina múltiples árboles de regresión para obtener predicciones. Se utiliza una configuración fija de tres predictores candidatos por división (`mtry = 3`), sin ajustar este parámetro con el conjunto de prueba.
+
+```{r}
+# Entrenar modelo Random Forest
+model_rf <- train(fml,
+                  data = train_data,
+                  method = "rf",
+                  trControl = control,
+                  tuneGrid = data.frame(mtry = 3),
+                  metric = "RMSE",
+                  importance = TRUE)
+
+# Mostrar resultados del modelo
+print(model_rf)
+```
+
+## Almacenamiento de los modelos
+
+```{r}
+# Almacenar todos los modelos
+modelos <- list(
+  RegresionLineal = model_linear,
+  Arbol = model_tree,
+  RandomForest = model_rf
+)
+```
+
+# Evaluación de los modelos predictivos
+
+Se calculan RMSE, MAE y R² sobre el mismo conjunto de prueba. Se conserva el procedimiento del Estudio de Caso 1, donde R² se calcula como la correlación de Pearson al cuadrado entre los valores reales y predichos. Este R² mide asociación lineal y no penaliza directamente todos los errores de calibración; por ello se prioriza RMSE para la selección del modelo.
+
+```{r}
+# Crear marco de resultados
+resultados <- data.frame(
+  Modelo = character(),
+  RMSE = numeric(),
+  MAE = numeric(),
+  R2 = numeric(),
+  stringsAsFactors = FALSE
+)
+
+# Recorremos todos los modelos para evaluar
+for (nombre_modelo in names(modelos)) {
+  modelo <- modelos[[nombre_modelo]]
+
+  # Generar predicciones
+  pred <- predict(modelo, newdata = test_data)
+
+  # Calcular métricas
+  RMSE <- sqrt(mean((test_data$cnt - pred)^2))
+  MAE <- mean(abs(test_data$cnt - pred))
+  R2 <- cor(test_data$cnt, pred)^2
+
+  # Guardar resultados
+  resultados <- rbind(resultados, data.frame(
+    Modelo = nombre_modelo,
+    RMSE = RMSE,
+    MAE = MAE,
+    R2 = R2
+  ))
+}
+```
+
+```{r}
+# Mostrar tabla ordenada por RMSE
+resultados <- resultados[order(resultados$RMSE), ]
+kable(resultados, digits = 4)
+```
+
+# Comparación técnica de los modelos
+
+Un menor RMSE y MAE indica menores errores de predicción. Un mayor R², según la definición empleada, indica una mayor asociación lineal entre los valores reales y predichos.
+
+## Comparación de RMSE
+
+```{r}
+ggplot(resultados, aes(x = Modelo, y = RMSE)) +
+  geom_col(fill = "steelblue") +
+  labs(title = "Comparación de modelos mediante RMSE",
+       x = "Modelo", y = "RMSE") +
+  theme_minimal()
+```
+
+## Comparación de MAE
+
+```{r}
+ggplot(resultados, aes(x = Modelo, y = MAE)) +
+  geom_col(fill = "steelblue") +
+  labs(title = "Comparación de modelos mediante MAE",
+       x = "Modelo", y = "MAE") +
+  theme_minimal()
+```
+
+## Comparación de R²
+
+```{r}
+ggplot(resultados, aes(x = Modelo, y = R2)) +
+  geom_col(fill = "steelblue") +
+  labs(title = "Comparación de modelos mediante R²",
+       x = "Modelo", y = "R²") +
+  theme_minimal()
+```
+
+## Modelo con mejor desempeño
+
+```{r}
+# Identificar el modelo con menor RMSE
+resultados[1, ]
+```
+
+```{r}
+# Identificar el modelo con menor MAE
+resultados[which.min(resultados$MAE), ]
+```
+
+```{r}
+# Identificar el modelo con mayor R2
+resultados[which.max(resultados$R2), ]
+```
+
+Interpretación: La regresión lineal múltiple presentó el mejor desempeño entre los tres modelos evaluados, obteniendo un RMSE de 1200,872, un MAE de 882,2325 y un R² de 0,7303. Estos resultados permiten seleccionarla preliminarmente como el modelo más adecuado para estimar la demanda diaria de bicicletas bajo las condiciones evaluadas. \## Comparación de valores reales y predichos
+
+Se utiliza una línea de referencia roja que representa la coincidencia entre el valor real y el valor predicho. La cercanía de los puntos a esta línea permite evaluar visualmente el ajuste predictivo.
+
+### Regresión lineal múltiple
+
+```{r}
+pred_linear <- predict(model_linear, newdata = test_data)
+
+ggplot(data.frame(real = test_data$cnt, pred = pred_linear),
+       aes(x = real, y = pred)) +
+  geom_point() +
+  geom_abline(slope = 1, intercept = 0, color = "red") +
+  labs(title = "Valores reales y predichos - Regresión lineal",
+       x = "Valores reales", y = "Valores predichos") +
+  theme_minimal()
+```
+
+### Árbol de regresión
+
+```{r}
+pred_tree <- predict(model_tree, newdata = test_data)
+
+ggplot(data.frame(real = test_data$cnt, pred = pred_tree),
+       aes(x = real, y = pred)) +
+  geom_point() +
+  geom_abline(slope = 1, intercept = 0, color = "red") +
+  labs(title = "Valores reales y predichos - Árbol de regresión",
+       x = "Valores reales", y = "Valores predichos") +
+  theme_minimal()
+```
+
+### Random Forest
+
+```{r}
+pred_rf <- predict(model_rf, newdata = test_data)
+
+ggplot(data.frame(real = test_data$cnt, pred = pred_rf),
+       aes(x = real, y = pred)) +
+  geom_point() +
+  geom_abline(slope = 1, intercept = 0, color = "red") +
+  labs(title = "Valores reales y predichos - Random Forest",
+       x = "Valores reales", y = "Valores predichos") +
+  theme_minimal()
+```
+
+# Análisis preliminar de importancia de variables
+
+Se obtiene la importancia de las variables mediante Random Forest, siguiendo el procedimiento de la Clase 12 B. La importancia representa la contribución predictiva dentro de este modelo y no demuestra causalidad. Las variables categóricas pueden aparecer desglosadas por niveles en la salida de `caret`.
+
+```{r}
+# Obtener importancia de variables
+importancia_rf <- varImp(model_rf)
+
+# Mostrar tabla en consola
+print(importancia_rf)
+```
+
+```{r}
+# Graficar
+plot(importancia_rf,
+     main = "Importancia de variables - Modelo Random Forest")
+```
+
+Interpretación El año y la temperatura presentan la mayor importancia relativa dentro del modelo Random Forest, con valores de 100 y 91,805, respectivamente. Estos resultados, junto con la relevancia de la humedad y las características mensuales, respaldan parcialmente la hipótesis relacionada con los factores climáticos y temporales. La importancia obtenida no representa una relación causal.
+
+# Conclusiones
+
+Durante el segundo avance se realizó la preparación final del conjunto de datos y el entrenamiento de tres modelos predictivos mediante técnicas de regresión en R.
+
+La regresión lineal múltiple presentó el mejor desempeño, obteniendo los menores valores de RMSE y MAE, así como el mayor R². Por otra parte, el análisis de importancia de variables mediante Random Forest permitió identificar el año y la temperatura como características relevantes para la estimación de la demanda.
+
+Los resultados respaldan parcialmente la hipótesis inicial y establecen una base para la etapa final del proyecto. Entre las principales limitaciones se encuentra la disponibilidad de datos de únicamente dos años, el uso de un solo periodo de prueba y la ausencia de optimización de hiperparámetros.
+
+# Referencias
+
+Fanaee-T, H. (2013). *Bike sharing* \[Conjunto de datos\]. UCI Machine Learning Repository. <https://doi.org/10.24432/C5W894>
+
+# Resultados finales de predicción
+
+## Métricas finales sobre datos de prueba
+
+Se utilizaron los mismos 147 registros de prueba y los tres modelos entrenados anteriormente. Se conservan las métricas originales para mantener la comparabilidad con el Avance 2. Se añade el R² predictivo, que mide cuánto mejora cada modelo frente a usar el promedio observado como predicción.
+
+```{r}
+predicciones <- data.frame(
+  fecha = tail(datos_modelo$dteday, nrow(test_data)),
+  real = test_data$cnt,
+  RegresionLineal = as.numeric(pred_linear),
+  Arbol = as.numeric(pred_tree),
+  RandomForest = as.numeric(pred_rf)
+)
+
+metricas_finales <- resultados
+metricas_finales$R2_predictivo <- sapply(metricas_finales$Modelo, function(nombre) {
+  pred <- predicciones[[nombre]]
+  1 - sum((predicciones$real - pred)^2) /
+    sum((predicciones$real - mean(predicciones$real))^2)
+})
+
+kable(metricas_finales, digits = 4,
+      caption = "Resultados finales de los modelos en el conjunto de prueba")
+```
+
+La comparación mediante RMSE indica que **RegresionLineal** obtuvo el menor error cuadrático medio (1200.87 alquileres). El menor MAE corresponde a **RegresionLineal** (882.23 alquileres). Un RMSE mayor que el MAE indica que algunos errores grandes tienen un peso importante en la evaluación.
+
+El R² original del Avance 2 se calculó como la correlación entre valores reales y predichos elevada al cuadrado. El **R² predictivo** es diferente: considera directamente la magnitud de los errores y puede ser negativo cuando el modelo predice peor que el promedio de la muestra de prueba.
+
+## Gráficos de predicción frente a valores reales
+
+Los diagramas de dispersión individuales de los tres modelos se presentaron en el apartado anterior. A continuación, se comparan las predicciones con los valores reales respetando el orden cronológico de los datos de prueba.
+
+```{r}
+predicciones_largas <- predicciones %>%
+  pivot_longer(cols = c(RegresionLineal, Arbol, RandomForest),
+               names_to = "Modelo", values_to = "Prediccion")
+
+ggplot(predicciones_largas, aes(x = fecha)) +
+  geom_line(aes(y = real, color = "Real"), linewidth = 0.5) +
+  geom_line(aes(y = Prediccion, color = "Predicción"), linewidth = 0.5) +
+  facet_wrap(~ Modelo, ncol = 1) +
+  scale_color_manual(values = c("Real" = "black", "Predicción" = "steelblue")) +
+  labs(title = "Demanda diaria real y predicha por modelo",
+       x = "Fecha", y = "Alquileres diarios", color = "Serie") +
+  theme_minimal()
+```
+
+Las líneas cercanas muestran predicciones más precisas; cuando se separan, existe un error de estimación. Esta representación permite observar en qué fechas se producen los errores y si algún modelo tiende a quedar por debajo de los valores reales durante los días de demanda elevada.
+
+## Errores del modelo seleccionado
+
+```{r}
+mejor_modelo <- metricas_finales$Modelo[which.min(metricas_finales$RMSE)]
+errores_finales <- predicciones %>%
+  transmute(fecha, real,
+            predicho = .data[[mejor_modelo]],
+            error = real - predicho)
+
+ggplot(errores_finales, aes(x = fecha, y = error)) +
+  geom_col(fill = "steelblue") +
+  geom_hline(yintercept = 0, color = "red") +
+  labs(title = paste("Errores de predicción -", mejor_modelo),
+       x = "Fecha", y = "Error (real - predicho)") +
+  theme_minimal()
+```
+
+Los errores positivos indican **subestimación** de la demanda y los negativos indican **sobreestimación**. Esta información puede utilizarse para identificar días en los que sería necesario revisar las previsiones operativas.
+
+## Revisión de Random Forest en días de alta demanda
+
+```{r}
+umbral_alto <- quantile(predicciones$real, 0.75)
+dias_altos <- predicciones %>% filter(real >= umbral_alto)
+
+revision_rf <- data.frame(
+  Indicador = c("Días de demanda alta", "Demanda real promedio",
+                "Predicción RF promedio", "Error promedio (real - predicho)",
+                "Porcentaje de días subestimados"),
+  Valor = c(nrow(dias_altos), mean(dias_altos$real),
+            mean(dias_altos$RandomForest),
+            mean(dias_altos$real - dias_altos$RandomForest),
+            100 * mean(dias_altos$real > dias_altos$RandomForest))
+)
+
+kable(revision_rf, digits = 2,
+      caption = "Comportamiento de Random Forest en el cuartil superior de demanda")
+```
+
+Se consideraron días de alta demanda aquellos con alquileres iguales o superiores al percentil 75 del conjunto de prueba. En ese grupo, Random Forest tuvo un error promedio de **2019.13** alquileres (real menos predicho). El resultado indica subestimación promedio de los días de alta demanda. El hecho de que el período de prueba corresponda a fechas posteriores al entrenamiento puede dificultar que los modelos basados en árboles reproduzcan niveles de demanda que no observaron previamente. Esto es una explicación posible, no una causa demostrada.
