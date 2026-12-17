@@ -176,10 +176,7 @@ Full execution of all three models in R has not yet been independently revalidat
 
 ## Data Source and Reference
 
-Fanaee-T, H. (2013). Bike Sharing [Dataset]. UCI Machine Learning Repository.
-
-- [Original Dataset](https://archive.ics.uci.edu/dataset/275/bike+sharing+dataset)
-- [DOI: 10.24432/C5W894](https://doi.org/10.24432/C5W894)
+Fanaee-T, H. (2013). [Bike Sharing Dataset](https://doi.org/10.24432/C5W894). UCI Machine Learning Repository.
 
 ## Project Context
 
